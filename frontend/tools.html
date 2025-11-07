@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>工具 | 温度→电压 & 上位机模拟器</title>
+  <style>
+    body { font-family: system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, "PingFang SC", "Microsoft YaHei", sans-serif; margin: 16px; }
+    .grid { display: grid; grid-template-columns: 1fr; gap: 16px; }
+    @media (min-width: 1200px) { .grid { grid-template-columns: 1fr 1fr; } }
+    .card { border: 1px solid #eee; border-radius: 8px; padding: 12px; box-shadow: 0 1px 3px rgba(0,0,0,0.06); }
+    h1,h2 { margin: 0 0 12px 0; }
+    label { display: inline-block; min-width: 96px; }
+    input, select { padding: 6px 8px; margin: 4px 8px 4px 0; }
+    button { padding: 8px 12px; margin-right: 8px; }
+    .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .muted { color: #666; font-size: 12px; }
+    nav a { margin-right: 12px; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace; }
+  </style>
+</head>
+<body>
+  <nav>
+    <a href="/">返回首页</a>
+  </nav>
+  <h1>工具</h1>
+
+  <div class="grid">
+    <div class="card">
+      <h2>温度 → 建议电压 计算器</h2>
+      <div class="row">
+        <label>输入温度</label>
+        <input id="calc-temp" type="number" step="0.01" value="25" />
+        <button id="calc-btn">计算</button>
+      </div>
+      <div class="row">
+        <span id="calc-result" class="mono"></span>
+      </div>
+      <div class="muted">基于当前已训练权重计算，不进行训练。</div>
+    </div>
+
+    <div class="card">
+      <h2>上位机模拟器</h2>
+      <div class="row">
+        <label>温度范围</label>
+        <input id="sim-tmin" type="number" step="0.01" value="-5" /> ~
+        <input id="sim-tmax" type="number" step="0.01" value="30" />
+      </div>
+      <div class="row">
+        <label>电压范围</label>
+        <input id="sim-vmin" type="number" step="0.01" value="0.5" /> ~
+        <input id="sim-vmax" type="number" step="0.01" value="2.0" />
+      </div>
+      <div class="row">
+        <label>采样间隔(ms)</label>
+        <input id="sim-interval" type="number" step="100" value="1000" />
+        <label>模式</label>
+        <select id="sim-mode">
+          <option value="log">仅记录(/api/log)</option>
+          <option value="step">训练一步(/api/step)</option>
+        </select>
+      </div>
+      <div class="row">
+        <button id="sim-start">开始</button>
+        <button id="sim-stop" disabled>停止</button>
+        <span id="sim-status" class="muted"></span>
+      </div>
+      <div class="muted">会随机在给定范围内采样温度与电压，上报到后端。可用于无上位机情况下的数据产生与训练。</div>
+      <pre id="sim-log" class="mono" style="max-height:200px; overflow:auto; background:#fafafa; padding:8px; border:1px solid #eee;"></pre>
+    </div>
+  </div>
+
+  <script>
+    async function calcSuggest() {
+      const t = parseFloat(document.getElementById('calc-temp').value);
+      const res = await fetch(`/api/suggest?current_temp=${encodeURIComponent(t)}`);
+      const data = await res.json();
+      if (!res.ok) {
+        document.getElementById('calc-result').textContent = '错误: ' + (data.error || '请求失败');
+        return;
+      }
+      document.getElementById('calc-result').textContent = `输入温度=${data.current_temp} 建议电压=${data.suggested_voltage.toFixed(6)}  期望温度=${data.expected_temp}  权重(w1=${data.weights.w1.toFixed(6)}, w2=${data.weights.w2.toFixed(6)}, b=${data.weights.b.toFixed(6)})`;
+    }
+    document.getElementById('calc-btn').addEventListener('click', calcSuggest);
+
+    // 上位机模拟器
+    let simTimer = null;
+    function randIn(min, max) { return Math.random() * (max - min) + min; }
+    function appendLog(s) {
+      const el = document.getElementById('sim-log');
+      el.textContent += s + "\n";
+      el.scrollTop = el.scrollHeight;
+    }
+    async function sendOne(mode) {
+      const tmin = parseFloat(document.getElementById('sim-tmin').value);
+      const tmax = parseFloat(document.getElementById('sim-tmax').value);
+      const vmin = parseFloat(document.getElementById('sim-vmin').value);
+      const vmax = parseFloat(document.getElementById('sim-vmax').value);
+      const current_temp = randIn(tmin, tmax);
+      const voltage = randIn(vmin, vmax);
+      const body = JSON.stringify({ current_temp, voltage });
+      const url = mode === 'step' ? '/api/step' : '/api/log';
+      try {
+        const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || '请求失败');
+        appendLog(`[${new Date().toLocaleTimeString()}] mode=${mode} temp=${current_temp.toFixed(3)} V=${voltage.toFixed(3)} -> step=${data.step} loss=${data.loss.toFixed(6)} Vsuggest=${data.suggested_voltage.toFixed(4)}`);
+        document.getElementById('sim-status').textContent = `最近: step=${data.step} loss=${data.loss.toFixed(6)}`;
+      } catch (e) {
+        appendLog('错误: ' + e.message);
+      }
+    }
+    function startSim() {
+      if (simTimer) return;
+      document.getElementById('sim-start').disabled = true;
+      document.getElementById('sim-stop').disabled = false;
+      const mode = document.getElementById('sim-mode').value;
+      const interval = Math.max(100, parseInt(document.getElementById('sim-interval').value || '1000', 10));
+      appendLog('开始模拟...');
+      sendOne(mode);
+      simTimer = setInterval(() => sendOne(mode), interval);
+    }
+    function stopSim() {
+      if (!simTimer) return;
+      clearInterval(simTimer);
+      simTimer = null;
+      document.getElementById('sim-start').disabled = false;
+      document.getElementById('sim-stop').disabled = true;
+      document.getElementById('sim-status').textContent = '已停止';
+      appendLog('停止模拟.');
+    }
+    document.getElementById('sim-start').addEventListener('click', startSim);
+    document.getElementById('sim-stop').addEventListener('click', stopSim);
+  </script>
+</body>
+</html>

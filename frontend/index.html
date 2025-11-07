@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>AI 拟合监控面板</title>
+  <link rel="preconnect" href="https://cdn.jsdelivr.net" />
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+  <style>
+    body { font-family: system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, "PingFang SC", "Microsoft YaHei", sans-serif; margin: 16px; }
+    .grid { display: grid; grid-template-columns: 1fr; gap: 16px; }
+    @media (min-width: 1200px) { .grid { grid-template-columns: 1fr 1fr; } }
+    .card { border: 1px solid #eee; border-radius: 8px; padding: 12px; box-shadow: 0 1px 3px rgba(0,0,0,0.06); }
+    h1 { margin: 0 0 12px 0; }
+    label { display: block; margin: 4px 0; }
+    input { padding: 6px 8px; margin-right: 8px; }
+    button { padding: 8px 12px; }
+    .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .muted { color: #666; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <h1>AI 拟合监控面板</h1>
+  <div style="margin: 8px 0 16px 0;">
+    <a href="/tools">打开工具页（温度→电压计算器 / 上位机模拟器）</a>
+  </div>
+  <div class="card">
+    <div class="row">
+      <label>当前温度</label>
+      <input id="temp" type="number" step="0.01" value="25" />
+      <label>电压</label>
+      <input id="volt" type="number" step="0.01" value="1.5" />
+      <button id="send">提交一步 /step</button>
+      <span id="status" class="muted"></span>
+    </div>
+    <div class="muted">期望温度从后端读取（环境变量 EXPECTED_TEMP，可默认 50）</div>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <canvas id="tempChart" height="140"></canvas>
+    </div>
+    <div class="card">
+      <canvas id="voltChart" height="140"></canvas>
+    </div>
+    <div class="card">
+      <canvas id="lossChart" height="140"></canvas>
+    </div>
+  </div>
+
+  <script>
+    async function postStep() {
+      const current_temp = parseFloat(document.getElementById('temp').value);
+      const voltage = parseFloat(document.getElementById('volt').value);
+      const status = document.getElementById('status');
+      status.textContent = '提交中...';
+      try {
+        const res = await fetch('/api/step', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ current_temp, voltage })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || '请求失败');
+        status.textContent = `step=${data.step} loss=${data.loss.toFixed(6)} 建议电压=${data.suggested_voltage.toFixed(4)}`;
+      } catch (e) {
+        status.textContent = '错误: ' + e.message;
+      }
+    }
+
+    document.getElementById('send').addEventListener('click', postStep);
+
+    // CSV parsing
+    function parseCSV(text) {
+      const lines = text.trim().split(/\r?\n/);
+      const header = lines.shift().split(',');
+      return lines.map(line => {
+        const cols = line.split(',');
+        const obj = {};
+        header.forEach((h, i) => obj[h] = cols[i]);
+        return obj;
+      });
+    }
+
+    const tempCtx = document.getElementById('tempChart');
+    const voltCtx = document.getElementById('voltChart');
+    const lossCtx = document.getElementById('lossChart');
+
+    const tempChart = new Chart(tempCtx, {
+      type: 'line',
+      data: { labels: [], datasets: [
+        { label: '当前温度', data: [], borderColor: '#2563eb', tension: 0.2 },
+        { label: '预测下一温度', data: [], borderColor: '#16a34a', tension: 0.2 },
+        { label: '期望温度', data: [], borderColor: '#ef4444', borderDash: [6,3], tension: 0 }
+      ]},
+      options: { responsive: true, scales: { x: { title: { display: true, text: 'step'} }, y: { title: { display: true, text: '温度' } } } }
+    });
+
+    const voltChart = new Chart(voltCtx, {
+      type: 'line',
+      data: { labels: [], datasets: [
+        { label: '电压', data: [], borderColor: '#7c3aed', tension: 0.2 },
+        { label: '建议电压', data: [], borderColor: '#f59e0b', tension: 0.2 }
+      ]},
+      options: { responsive: true, scales: { x: { title: { display: true, text: 'step'} }, y: { title: { display: true, text: '电压' } } } }
+    });
+
+    const lossChart = new Chart(lossCtx, {
+      type: 'line',
+      data: { labels: [], datasets: [
+        { label: '损失', data: [], borderColor: '#0ea5e9', tension: 0.1 }
+      ]},
+      options: { responsive: true, scales: { x: { title: { display: true, text: 'step'} }, y: { type: 'logarithmic', title: { display: true, text: 'loss' } } } }
+    });
+
+    async function refresh() {
+      try {
+        const [historyText, lossText] = await Promise.all([
+          fetch('/data/history.csv?ts=' + Date.now()).then(r => r.text()),
+          fetch('/data/loss.csv?ts=' + Date.now()).then(r => r.text()),
+        ]);
+        const history = parseCSV(historyText);
+        const loss = parseCSV(lossText);
+
+        const steps = history.map(r => Number(r.step));
+
+        tempChart.data.labels = steps;
+        tempChart.data.datasets[0].data = history.map(r => Number(r.current_temp));
+        tempChart.data.datasets[1].data = history.map(r => Number(r.predicted_next_temp));
+        tempChart.data.datasets[2].data = history.map(r => Number(r.expected_temp));
+        tempChart.update();
+
+        voltChart.data.labels = steps;
+        voltChart.data.datasets[0].data = history.map(r => Number(r.voltage));
+        voltChart.data.datasets[1].data = history.map(r => Number(r.suggested_voltage));
+        voltChart.update();
+
+        lossChart.data.labels = loss.map(r => Number(r.step));
+        lossChart.data.datasets[0].data = loss.map(r => Number(r.loss));
+        lossChart.update();
+      } catch (e) {
+        console.warn('刷新失败', e);
+      }
+    }
+
+    setInterval(refresh, 2000);
+    refresh();
+  </script>
+</body>
+</html>
